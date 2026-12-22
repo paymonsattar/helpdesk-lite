@@ -27,4 +27,4 @@ Status rules appear in several stories: update (US-05), assign (US-07), status c
 - Repeating the same `PUT /status` gives `409` the second time, so clients shouldn't blindly retry it.
 
 ## AI involvement
-Claude pointed out that `/close`-only leaves `resolved` with no allowed `PUT /status` target, and that unassigning breaks the assignee rule. I chose the `USE_CLOSE_ENDPOINT` name and the no-op rules.
+Claude pointed out that `/close`-only leaves `resolved` with no allowed `PUT /status` target, and that unassigning breaks the assignee rule. A second Claude review suggested the USE_CLOSE_ENDPOINT name and the no-op rules, and I approved them.
