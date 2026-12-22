@@ -1,31 +1,56 @@
 # =============================================================================
-# HelpDesk Lite – DRAFT API contract (v0.1)
+# HelpDesk Lite – API contract (v0.2)
 #
-# ⚠️  VERY INCOMPLETE ON PURPOSE. This is a starting point, not a spec.
+# Covers the must-have stories US-01 to US-11. US-12 onwards are not designed
+# yet and will be added story by story.
 #
-# What's here:     a few must-have endpoints (US-01, US-02, US-03, US-10)
-#                  and the shared schemas they need.
-# What's missing:  most of the API – filtering (US-04), updates (US-05),
-#                  agents (US-06), assignment (US-07), status changes (US-08),
-#                  closing (US-09) and everything after that.
+# Decisions behind this contract are recorded in docs/adr/:
+#   001 stack · 002 persistence · 003 API conventions · 004 ticket workflow
 #
-# Your job: extend it, change anything you disagree with, and record the
-# significant choices as ADRs in docs/adr/. Look for the "DESIGN DECISION"
-# comments – each one is an open question for you to answer.
+# Conventions that apply to every endpoint (ADR 003):
+#   - IDs are positive integers. A path ID that is badly formed returns 400;
+#     a well-formed ID that does not exist returns 404.
+#   - Request bodies must be a JSON object sent as application/json. A missing
+#     or wrong Content-Type returns 400 VALIDATION_FAILED; malformed JSON
+#     returns 400 INVALID_JSON; a body over 100 KB returns 413.
+#   - Unknown or read-only body fields and unknown query parameters are
+#     rejected with 400. A repeated query parameter is rejected with 400.
+#   - Leading and trailing whitespace is trimmed from string inputs before
+#     validation and storage. Emails are also lowercased.
+#   - Every 4xx and 5xx response uses the Error schema.
+#   - Unknown routes and unsupported methods return 404 NOT_FOUND, except
+#     OPTIONS, which keeps Express's default handling (200 with an Allow
+#     header) so browsers can make cross-origin preflight requests.
+#   - Checks run in this order: 400 (path, query, body) → 404 (ticket) →
+#     422 (referenced agent) → 409 (state).
 # =============================================================================
 openapi: 3.0.3
 info:
   title: HelpDesk Lite API
-  version: 0.1.0-draft
+  version: 0.2.0
   description: >
-    Draft contract for HelpDesk Lite. Very incomplete – see the comments
-    at the top of this file.
+    Support-ticket service. Requesters raise tickets; support agents pick them
+    up, work them through open → in_progress → resolved → closed, and close
+    them with a resolution. See the conventions at the top of this file and
+    ADR 003 for rules that apply to every endpoint.
+
+tags:
+  - name: tickets
+  - name: workflow
+  - name: agents
+  - name: platform
 
 paths:
   /tickets:
     post:
+      tags: [tickets]
       summary: Raise a ticket (US-01)
       operationId: createTicket
+      description: >
+        Creates a ticket with status `open`, no assignee and priority `medium`
+        unless given. Server-owned fields (`id`, `status`, `assigneeId`,
+        `resolution`, `createdAt`, `updatedAt`, `closedAt`) are rejected with
+        400, as are any other unknown fields. No ticket is created on error.
       requestBody:
         required: true
         content:
@@ -37,35 +62,56 @@ paths:
           description: Ticket created
           headers:
             Location:
-              description: URL of the new ticket
+              description: Path of the new ticket, e.g. `/tickets/42`
               schema:
                 type: string
+                example: /tickets/42
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Ticket'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
     get:
-      summary: List tickets (US-03)
+      tags: [tickets]
+      summary: List and filter tickets (US-03, US-04)
       operationId: listTickets
-      # DESIGN DECISION: page/pageSize, or cursor-based pagination?
-      # DESIGN DECISION: add the US-04 filters (status, priority, assigneeId) here.
+      description: >
+        Returns a page of tickets ordered newest first by `createdAt`, then by
+        `id` descending so that ties are stable across pages. Filters combine
+        with AND and work with pagination. A page past the end returns an
+        empty `items` array with the real `total`. An empty system returns an
+        empty list, not an error.
       parameters:
-        - name: page
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: status
           in: query
+          description: Return only tickets with this status.
           schema:
-            type: integer
-            minimum: 1
-            default: 1
-        - name: pageSize
+            $ref: '#/components/schemas/Status'
+        - name: priority
           in: query
+          description: Return only tickets with this priority.
           schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-            default: 20
+            $ref: '#/components/schemas/Priority'
+        - name: assigneeId
+          in: query
+          description: >
+            Return only tickets assigned to this agent, or `none` for
+            unassigned tickets. An ID with no matching agent returns 200 with
+            an empty list. Anything other than `none` or a positive integer
+            returns 400.
+          schema:
+            oneOf:
+              - type: string
+                enum: [none]
+              - $ref: '#/components/schemas/Id'
       responses:
         '200':
           description: A page of tickets, newest first
@@ -74,67 +120,462 @@ paths:
               schema:
                 $ref: '#/components/schemas/TicketPage'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: >
+            VALIDATION_FAILED. A bad `page` or `pageSize`, an unknown `status`
+            or `priority` (the detail lists the allowed values in `allowed`),
+            a bad `assigneeId`, an unknown query parameter or a repeated one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Request validation failed
+                  details:
+                    - field: status
+                      reason: must be one of the allowed values
+                      allowed: [open, in_progress, resolved, closed]
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /tickets/{id}:
     parameters:
-      - name: id
-        in: path
-        required: true
-        # DESIGN DECISION: integer IDs or UUIDs? What does an invalid ID return?
-        schema:
-          type: string
+      - $ref: '#/components/parameters/TicketId'
     get:
+      tags: [tickets]
       summary: View a single ticket (US-02)
       operationId: getTicket
       responses:
         '200':
-          description: The ticket
+          description: The ticket, with every field in the Ticket schema
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Ticket'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
-    # TODO: update ticket details (US-05). PATCH or PUT? Which fields?
+        '500':
+          $ref: '#/components/responses/InternalError'
 
-  # TODO: assignment (US-07) – a sub-resource like /tickets/{id}/assignee,
-  #       or a field on the ticket? Your call.
-  # TODO: status changes (US-08) and closing (US-09).
-  # TODO: /agents (US-06).
+    patch:
+      tags: [tickets]
+      summary: Update ticket details (US-05)
+      operationId: updateTicket
+      description: >
+        Updates only the fields given, from `title`, `description` and
+        `priority`. At least one is required. Status and assignee cannot be
+        changed here (use `/status`, `/assignee` and `/close`); sending them,
+        or any other field, returns 400. `updatedAt` changes on every
+        successful update and `createdAt` never changes. A `closed` ticket
+        cannot be updated.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketUpdate'
+      responses:
+        '200':
+          description: The updated ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: TICKET_CLOSED. The ticket is closed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tickets/{id}/assignee:
+    parameters:
+      - $ref: '#/components/parameters/TicketId'
+    put:
+      tags: [tickets, workflow]
+      summary: Assign or unassign a ticket (US-07)
+      operationId: setAssignee
+      description: >
+        `{ "agentId": 7 }` assigns the ticket. If the ticket is `open` it
+        moves to `in_progress` automatically (ADR 004). `{ "agentId": null }`
+        unassigns it and leaves the status unchanged, even if it is
+        `in_progress`.
+
+
+        No-ops: assigning the current assignee again, or unassigning a ticket
+        with no assignee, returns 200 and leaves `updatedAt` unchanged. The
+        exception is an `open` ticket assigned to its current assignee: it
+        still moves to `in_progress` and `updatedAt` changes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssigneeUpdate'
+      responses:
+        '200':
+          description: The updated ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >
+            TICKET_CLOSED. The ticket is closed, so it can't be assigned or
+            unassigned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: AGENT_NOT_FOUND. No agent has the given `agentId`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tickets/{id}/status:
+    parameters:
+      - $ref: '#/components/parameters/TicketId'
+    put:
+      tags: [workflow]
+      summary: Move a ticket through its workflow (US-08)
+      operationId: setStatus
+      description: >
+        Allowed transitions through this endpoint: `open → in_progress`
+        (needs an assignee), `in_progress → open` (keeps the assignee) and
+        `in_progress → resolved`. `resolved → closed` is only possible
+        through `POST /tickets/{id}/close`. Everything else, including
+        setting the current status again, returns 409. The 409 details list
+        the allowed next statuses in `allowed` (empty for `closed`).
+        `updatedAt` changes on success.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatusUpdate'
+      responses:
+        '200':
+          description: The updated ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '400':
+          description: >
+            VALIDATION_FAILED. A bad path ID, a missing `status`, a value that
+            isn't a status (the detail lists the allowed values), or an
+            unknown field. INVALID_JSON for malformed JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >
+            INVALID_STATUS_TRANSITION: the transition isn't allowed. For a
+            resolved ticket the message points to `POST /tickets/{id}/close`.
+
+            USE_CLOSE_ENDPOINT: the ticket is `resolved` and the request asks
+            for `closed`; use `POST /tickets/{id}/close`.
+
+            ASSIGNEE_REQUIRED: the ticket has no assignee, so it can't move to
+            `in_progress`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalidTransition:
+                  value:
+                    error:
+                      code: INVALID_STATUS_TRANSITION
+                      message: Cannot move a ticket from open to closed. Allowed next statuses are in_progress.
+                      details:
+                        - field: status
+                          reason: transition not allowed
+                          allowed: [in_progress]
+                useCloseEndpoint:
+                  value:
+                    error:
+                      code: USE_CLOSE_ENDPOINT
+                      message: Close a resolved ticket with POST /tickets/42/close and a resolution.
+                      details:
+                        - field: status
+                          reason: use POST /tickets/42/close
+                          allowed: [closed]
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tickets/{id}/close:
+    parameters:
+      - $ref: '#/components/parameters/TicketId'
+    post:
+      tags: [workflow]
+      summary: Close a ticket with a resolution (US-09)
+      operationId: closeTicket
+      description: >
+        Closes a `resolved` ticket. Sets `status` to `closed`, saves the
+        resolution and sets `closedAt` and `updatedAt`. A closed ticket still
+        appears in `GET /tickets?status=closed`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CloseTicket'
+      responses:
+        '200':
+          description: The closed ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '400':
+          description: >
+            VALIDATION_FAILED. A bad path ID, or a missing, empty,
+            whitespace-only or over-long `resolution`, or an unknown field.
+            INVALID_JSON for malformed JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: >
+            INVALID_STATUS_TRANSITION. Only `resolved` tickets can be closed.
+            The details list the allowed next statuses from the current one.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /agents:
+    post:
+      tags: [agents]
+      summary: Add a support agent (US-06)
+      operationId: createAgent
+      description: >
+        Emails are unique without regard to case, and stored lowercased.
+        Agents can't be edited or deleted in the MVP (ADR 002).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewAgent'
+      responses:
+        '201':
+          description: Agent created
+          headers:
+            Location:
+              description: Path of the new agent, e.g. `/agents/7`
+              schema:
+                type: string
+                example: /agents/7
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: DUPLICATE_EMAIL. An agent already has this email.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    get:
+      tags: [agents]
+      summary: List support agents (US-06)
+      operationId: listAgents
+      description: >
+        Returns every agent, ordered by `id` ascending, each with their open
+        ticket count. Not paginated in the MVP; the `items` wrapper leaves
+        room to add pagination later without breaking clients. Any query
+        parameter returns 400.
+      responses:
+        '200':
+          description: All agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /agents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/AgentId'
+    get:
+      tags: [agents]
+      summary: View a single agent (US-06)
+      operationId: getAgent
+      responses:
+        '200':
+          description: The agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /health:
     get:
+      tags: [platform]
       summary: Health check (US-10)
       operationId: health
+      description: >
+        Returns 200 when the data store answers a trivial query (`SELECT 1`)
+        on the live connection, and 503 when it doesn't.
       responses:
         '200':
           description: Service and data store are up
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  status:
-                    type: string
-                    example: ok
+                $ref: '#/components/schemas/Health'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
         '503':
-          description: Data store unreachable
+          $ref: '#/components/responses/ServiceUnavailable'
 
 components:
+  parameters:
+    TicketId:
+      name: id
+      in: path
+      required: true
+      description: >
+        Ticket ID. Must be a positive integer written as plain digits with no
+        leading zeros, sign, decimal point, exponent or whitespace, and no
+        larger than 9007199254740991. Anything else returns 400; a valid ID
+        with no ticket returns 404.
+      schema:
+        $ref: '#/components/schemas/Id'
+    AgentId:
+      name: id
+      in: path
+      required: true
+      description: Agent ID. Same format rules as the ticket ID.
+      schema:
+        $ref: '#/components/schemas/Id'
+    Page:
+      name: page
+      in: query
+      description: >
+        1-based page number, as plain digits. Zero, negative or non-numeric
+        values return 400.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: pageSize
+      in: query
+      description: >
+        Tickets per page, as plain digits. Zero, over 100 or non-numeric
+        values return 400.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+
   schemas:
+    Id:
+      type: integer
+      format: int64
+      minimum: 1
+      maximum: 9007199254740991
+      example: 42
+
     Priority:
       type: string
       enum: [low, medium, high, urgent]
 
     Status:
       type: string
-      # The allowed transitions between these are described in data-model.md.
+      description: >
+        Allowed transitions are described in docs/data-model.md and ADR 004.
       enum: [open, in_progress, resolved, closed]
+
+    Timestamp:
+      type: string
+      format: date-time
+      description: UTC, ISO 8601 with milliseconds, set by the server.
+      example: '2026-12-22T10:15:30.123Z'
 
     NewTicket:
       type: object
       required: [title, description, requesterEmail]
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Trimmed before validation.
+        description:
+          type: string
+          minLength: 1
+          maxLength: 5000
+          description: Trimmed before validation.
+        requesterEmail:
+          type: string
+          format: email
+          maxLength: 254
+          description: Trimmed and lowercased.
+        priority:
+          $ref: '#/components/schemas/Priority'
+
+    TicketUpdate:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      description: At least one field. `null` is not allowed for any field.
       properties:
         title:
           type: string
@@ -143,19 +584,62 @@ components:
         description:
           type: string
           minLength: 1
-        requesterEmail:
-          type: string
-          format: email
+          maxLength: 5000
         priority:
           $ref: '#/components/schemas/Priority'
 
+    AssigneeUpdate:
+      type: object
+      required: [agentId]
+      additionalProperties: false
+      properties:
+        agentId:
+          description: >
+            The agent to assign, or `null` to unassign. The key is required.
+            A value that isn't a positive integer or null returns 400. An
+            unknown agent returns 422.
+          allOf:
+            - $ref: '#/components/schemas/Id'
+          nullable: true
+
+    StatusUpdate:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status:
+          $ref: '#/components/schemas/Status'
+
+    CloseTicket:
+      type: object
+      required: [resolution]
+      additionalProperties: false
+      properties:
+        resolution:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: What fixed the problem. Trimmed before validation.
+
     Ticket:
       type: object
-      # DESIGN DECISION: is the assignee an ID, or an embedded agent object?
-      # TODO: add the resolution and closedAt fields (US-09).
+      required:
+        [
+          id,
+          title,
+          description,
+          requesterEmail,
+          priority,
+          status,
+          assigneeId,
+          resolution,
+          createdAt,
+          updatedAt,
+          closedAt,
+        ]
       properties:
         id:
-          type: string
+          $ref: '#/components/schemas/Id'
         title:
           type: string
         description:
@@ -168,17 +652,29 @@ components:
         status:
           $ref: '#/components/schemas/Status'
         assigneeId:
+          description: >
+            The assigned agent's ID, or null. An ID rather than an embedded
+            agent keeps the ticket flat and matches the `assigneeId` filter.
+          allOf:
+            - $ref: '#/components/schemas/Id'
+          nullable: true
+        resolution:
           type: string
           nullable: true
+          description: Set when the ticket is closed, otherwise null.
         createdAt:
-          type: string
-          format: date-time
+          $ref: '#/components/schemas/Timestamp'
         updatedAt:
-          type: string
-          format: date-time
+          $ref: '#/components/schemas/Timestamp'
+        closedAt:
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+          nullable: true
+          description: Set when the ticket is closed, otherwise null.
 
     TicketPage:
       type: object
+      required: [items, page, pageSize, total]
       properties:
         items:
           type: array
@@ -190,42 +686,172 @@ components:
           type: integer
         total:
           type: integer
+          description: Number of tickets matching the filters, across all pages.
+
+    NewAgent:
+      type: object
+      required: [name, email]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: Trimmed before validation.
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          description: Trimmed and lowercased. Unique without regard to case.
+
+    Agent:
+      type: object
+      required: [id, name, email, openTicketCount, createdAt]
+      properties:
+        id:
+          $ref: '#/components/schemas/Id'
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        openTicketCount:
+          type: integer
+          minimum: 0
+          description: >
+            Number of tickets assigned to this agent with status `open` or
+            `in_progress`. Worked out when read, never stored.
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+
+    AgentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent'
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    ErrorCode:
+      type: string
+      description: >
+        Fixed for this version of the API (ADR 003). New codes may be added
+        in later versions, so clients must treat a code they don't recognise
+        as a generic error for its HTTP status.
+      enum:
+        - VALIDATION_FAILED # 400
+        - INVALID_JSON # 400
+        - NOT_FOUND # 404
+        - INVALID_STATUS_TRANSITION # 409
+        - USE_CLOSE_ENDPOINT # 409
+        - ASSIGNEE_REQUIRED # 409
+        - TICKET_CLOSED # 409
+        - DUPLICATE_EMAIL # 409
+        - PAYLOAD_TOO_LARGE # 413
+        - AGENT_NOT_FOUND # 422
+        - INTERNAL_ERROR # 500
+        - SERVICE_UNAVAILABLE # 503
 
     Error:
       # Shared error shape for every 4xx/5xx (US-11).
-      # DESIGN DECISION: which error codes will you use? List them here.
       type: object
+      required: [error]
       properties:
         error:
           type: object
           required: [code, message]
           properties:
             code:
-              type: string
-              example: VALIDATION_FAILED
+              $ref: '#/components/schemas/ErrorCode'
             message:
               type: string
+              description: >
+                Human-readable. For 500 it is always generic; stack traces and
+                internals are logged on the server and never returned.
             details:
               type: array
+              description: >
+                One entry per problem. VALIDATION_FAILED lists every field
+                that failed, not just the first. Omitted when there is nothing
+                field-specific to say.
               items:
-                type: object
-                properties:
-                  field:
-                    type: string
-                  reason:
-                    type: string
+                $ref: '#/components/schemas/ErrorDetail'
+
+    ErrorDetail:
+      type: object
+      required: [field, reason]
+      properties:
+        field:
+          type: string
+          description: >
+            Name of the body field, query parameter or path parameter (e.g.
+            `title`, `pageSize`, `id`). `body` for problems with the body as a
+            whole, such as a wrong Content-Type or an empty PATCH.
+        reason:
+          type: string
+        allowed:
+          type: array
+          items:
+            type: string
+          description: >
+            For enum fields, the allowed values. For workflow conflicts, the
+            allowed next statuses from the ticket's current status.
 
   responses:
     BadRequest:
-      description: Invalid input
+      description: >
+        VALIDATION_FAILED for a bad path ID, query parameter or body field, an
+        unknown or read-only field, or a missing or wrong Content-Type.
+        INVALID_JSON for a body that isn't valid JSON.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: VALIDATION_FAILED
+              message: Request validation failed
+              details:
+                - field: title
+                  reason: must be 1–120 characters
+                - field: status
+                  reason: read-only field
     NotFound:
-      description: Resource not found
+      description: >
+        NOT_FOUND. No resource has this ID. Also returned in the same shape
+        for unknown routes and unsupported methods other than OPTIONS.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
-    # TODO: Conflict (409) and UnprocessableEntity (422) – needed from US-05 onwards.
+    PayloadTooLarge:
+      description: PAYLOAD_TOO_LARGE. The request body is over 100 KB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: INTERNAL_ERROR. Unexpected failure; the message is generic.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: INTERNAL_ERROR
+              message: An unexpected error occurred
+    ServiceUnavailable:
+      description: SERVICE_UNAVAILABLE. The data store can't be reached.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
