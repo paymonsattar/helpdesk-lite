@@ -6,7 +6,7 @@ Field names, status values and paths below match the **very incomplete** draft c
 
 ## How to use this backlog
 
-- **One story per branch, one small PR per story.** Name branches `us-01-raise-ticket` and so on, and put `Closes #<issue>` in the PR description.
+- **One story per branch, one small PR per story.** Name branches `feature/US-01-raise-ticket` and so on (`feature/US-XX-short-name`, with `US-00` for setup work), and put `Closes #<issue>` in the PR description.
 - **Must** stories are the MVP. They need to work end to end, with tests passing in CI, by the end of Day 2.
 - **Should** stories are for Day 3 if you have time.
 - **Could** stories are stretch work. Each one fits an optional module on Day 4.
