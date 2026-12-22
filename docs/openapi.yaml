@@ -598,8 +598,10 @@ components:
             The agent to assign, or `null` to unassign. The key is required.
             A value that isn't a positive integer or null returns 400. An
             unknown agent returns 422.
-          allOf:
-            - $ref: '#/components/schemas/Id'
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
           nullable: true
 
     StatusUpdate:
@@ -655,8 +657,10 @@ components:
           description: >
             The assigned agent's ID, or null. An ID rather than an embedded
             agent keeps the ticket flat and matches the `assigneeId` filter.
-          allOf:
-            - $ref: '#/components/schemas/Id'
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 9007199254740991
           nullable: true
         resolution:
           type: string
@@ -667,8 +671,8 @@ components:
         updatedAt:
           $ref: '#/components/schemas/Timestamp'
         closedAt:
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          type: string
+          format: date-time
           nullable: true
           description: Set when the ticket is closed, otherwise null.
 
