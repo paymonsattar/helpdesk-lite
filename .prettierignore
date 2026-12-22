@@ -1,0 +1,10 @@
+# Course material – do not reformat
+docs/
+*.md
+.github/ISSUE_TEMPLATE/
+.devcontainer/
+
+# Generated
+dist/
+coverage/
+package-lock.json
